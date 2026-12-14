@@ -10,6 +10,7 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <PubSubClient.h>
+#include <Adafruit_NeoPixel.h>
 #include <IRremoteESP8266.h>
 #include <IRrecv.h>
 #include <IRsend.h>
@@ -34,6 +35,8 @@ struct Config {
 IRsend *tx[NUM_CHANNELS];
 IRrecv irrecv(RX_PIN, CAPTURE_BUF, CAPTURE_TIMEOUT_MS, true);
 decode_results results;
+Adafruit_NeoPixel statusPixel(STATUS_PIXEL_COUNT, STATUS_PIXEL_PIN, NEO_GRB + NEO_KHZ800);
+uint32_t statusPixelOffAt = 0;
 
 WebServer http(80);
 WiFiServer tcp(TCP_PORT);
@@ -54,6 +57,34 @@ bool learnActive = false;
 String learnName;
 String learnStatus = "idle";
 uint32_t learnDeadline = 0;
+
+// Channel colors: red, green, blue, yellow. Receive/learn is cyan.
+const uint32_t TX_COLORS[NUM_CHANNELS] = {
+  0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00
+};
+const uint32_t RX_COLOR = 0x00FFFF;
+
+void setStatusPixel(uint32_t color) {
+  statusPixel.setPixelColor(0, color);
+  statusPixel.show();
+}
+
+void showTxStatus(int ch) {
+  if (ch >= 1 && ch <= NUM_CHANNELS) setStatusPixel(TX_COLORS[ch - 1]);
+  statusPixelOffAt = 0;
+}
+
+void showRxStatus(uint32_t durationMs = 0) {
+  setStatusPixel(RX_COLOR);
+  statusPixelOffAt = durationMs ? millis() + durationMs : 0;
+}
+
+void updateStatusPixel() {
+  if (statusPixelOffAt && (int32_t)(millis() - statusPixelOffAt) >= 0) {
+    setStatusPixel(0);
+    statusPixelOffAt = 0;
+  }
+}
 
 // -------------------------------------------------------------- helpers ----
 bool loadJson(const char *path, JsonDocument &doc) {
@@ -94,8 +125,8 @@ String errJson(const String &m) {
 }
 
 String summarize(JsonVariantConst c) {
-  if (c["raw"].is<JsonArray>()) {
-    return "raw (" + String((unsigned)c["raw"].size()) + " pulses, " + String((int)(c["hz"] | 38)) + " kHz)";
+  if (c["raw"].is<JsonArrayConst>()) {
+    return "raw (" + String((unsigned)c["raw"].size()) + " pulses, " + String((int)(c["hz"] | IR_DEFAULT_KHZ)) + " kHz)";
   }
   return String(c["proto"] | "?") + " " + String((int)(c["bits"] | 0)) + "b 0x" + String(c["hex"] | "");
 }
@@ -153,10 +184,10 @@ void tcpBroadcast(const String &s) {
 
 // ----------------------------------------------------------------- send ----
 // Returns "" on success, otherwise an error message.
-// A single code is either {raw:[...], hz:38} or {proto:"NEC", bits:32, hex:"20DF10EF"}.
+// A single code is either {raw:[...], hz:IR_DEFAULT_KHZ} or {proto:"NEC", bits:32, hex:"20DF10EF"}.
 String sendOneCode(IRsend *s, JsonVariantConst c, int repeat) {
-  uint16_t khz = c["hz"] | 38;
-  if (c["raw"].is<JsonArray>()) {
+  uint16_t khz = c["hz"] | IR_DEFAULT_KHZ;
+  if (c["raw"].is<JsonArrayConst>()) {
     JsonArrayConst a = c["raw"].as<JsonArrayConst>();
     size_t n = a.size();
     if (n == 0) return "empty raw data";
@@ -193,7 +224,8 @@ String doSend(int ch, JsonVariantConst c, int repeat) {
   String err = "";
 
   digitalWrite(STATUS_LED, HIGH);
-  if (c["seq"].is<JsonArray>()) {
+  showTxStatus(ch);
+  if (c["seq"].is<JsonArrayConst>()) {
     for (JsonVariantConst step : c["seq"].as<JsonArrayConst>()) {
       if (step["delayMs"].is<int>()) {
         delay(step["delayMs"].as<int>());
@@ -206,10 +238,13 @@ String doSend(int ch, JsonVariantConst c, int repeat) {
     err = sendOneCode(s, c, repeat);
   }
   digitalWrite(STATUS_LED, LOW);
+  setStatusPixel(0);
   return err;
 }
 
 void reportSend(int ch, const String &what, const String &err) {
+  Serial.printf("SEND ch=%d cmd=%s %s\n", ch, what.c_str(),
+                err.isEmpty() ? "ok" : ("ERROR: " + err).c_str());
   JsonDocument d;
   d["event"] = "sent";
   d["ch"] = ch;
@@ -221,10 +256,18 @@ void reportSend(int ch, const String &what, const String &err) {
   mqttPub("event", s);
 }
 
-String sendByName(int ch, const String &name, int repeat) {
+String sendByName(int ch, const String &name, int repeat, uint16_t hzOverride = 0) {
   JsonVariantConst c = lookupCmd(name);
   if (c.isNull()) return "unknown command: " + name;
-  String err = doSend(ch, c, repeat);
+  String err;
+  if (hzOverride && c["raw"].is<JsonArrayConst>()) {
+    JsonDocument adjusted;
+    adjusted.set(c);
+    adjusted["hz"] = hzOverride;
+    err = doSend(ch, adjusted.as<JsonVariantConst>(), repeat);
+  } else {
+    err = doSend(ch, c, repeat);
+  }
   reportSend(ch, name, err);
   return err;
 }
@@ -233,7 +276,8 @@ String sendByName(int ch, const String &name, int repeat) {
 String handleSendDoc(JsonVariantConst d) {
   int ch = d["ch"] | 0;
   int rep = d["repeat"] | 0;
-  if (d["cmd"].is<const char *>()) return sendByName(ch, String(d["cmd"].as<const char *>()), rep);
+  uint16_t hz = d["hz"] | 0;
+  if (d["cmd"].is<const char *>()) return sendByName(ch, String(d["cmd"].as<const char *>()), rep, hz);
   String err = doSend(ch, d, rep);
   reportSend(ch, "(adhoc)", err);
   return err;
@@ -245,6 +289,7 @@ void startLearn(const String &name) {
   learnActive = true;
   learnDeadline = millis() + LEARN_TIMEOUT_MS;
   learnStatus = "waiting";
+  showRxStatus();
   irrecv.enableIRIn();
   mqttPub("learn/status", "waiting");
 }
@@ -254,12 +299,15 @@ void stopLearn(const char *status) {
   irrecv.disableIRIn();
   learnStatus = status;
   digitalWrite(STATUS_LED, LOW);
+  if (strcmp(status, "learned") == 0) showRxStatus(350);
+  else setStatusPixel(0);
   mqttPub("learn/status", status);
 }
 
 void learnLoop() {
   if (!learnActive) return;
   digitalWrite(STATUS_LED, (millis() / 250) & 1);  // blink while waiting
+  if (!statusPixelOffAt) showRxStatus();
 
   if (irrecv.decode(&results)) {
     irrecv.resume();
@@ -269,23 +317,42 @@ void learnLoop() {
     if (rawLen < 4) return;  // noise
 
     JsonDocument e;
-    bool usable = results.decode_type != UNKNOWN && !hasACState(results.decode_type) && results.bits <= 64;
+    // Some receivers report a protocol name but zero bits/value for frames
+    // that are not safely representable as a decoded command. Treat those as
+    // raw captures so they can still be replayed reliably.
+    bool usable = results.decode_type != UNKNOWN && !hasACState(results.decode_type) &&
+                  results.bits > 0 && results.bits <= 64;
     if (usable) {
       e["proto"] = typeToString(results.decode_type);
       e["bits"] = results.bits;
       e["hex"] = uint64ToString(results.value, 16);
-      e["hz"] = 38;
+      e["hz"] = IR_DEFAULT_KHZ;
     } else {
       uint16_t *raw = resultToRawArray(&results);  // microseconds, caller frees
       JsonArray a = e["raw"].to<JsonArray>();
       for (uint16_t i = 0; i < rawLen; i++) a.add(raw[i]);
       delete[] raw;
-      e["hz"] = 38;
+      e["hz"] = IR_DEFAULT_KHZ;
     }
 
     String name = learnName;
     cmds[name].set(e.as<JsonVariantConst>());
-    saveJson(CMD_FILE, cmds);
+    bool saved = saveJson(CMD_FILE, cmds);
+    if (saved) {
+      // Verify the file can be reopened and contains the command before
+      // reporting success. This distinguishes a LittleFS failure from a TX
+      // hardware problem during troubleshooting.
+      JsonDocument verify;
+      saved = loadJson(CMD_FILE, verify) && !verify[name].isNull();
+    }
+    Serial.printf("LEARN name=%s save=%s summary=%s\n", name.c_str(),
+                  saved ? "ok" : "FAILED", summarize(e).c_str());
+    if (!saved) {
+      cmds.remove(name);
+      stopLearn("save_failed");
+      tcpBroadcast("LEARN_SAVE_FAILED " + name);
+      return;
+    }
 
     String sum = summarize(e);
     stopLearn("learned");
@@ -511,7 +578,8 @@ void hSendPost() {
 
 // Plain GET for simple control systems: /send?ch=1&cmd=POWER_TV&repeat=0
 void hSendGet() {
-  String e = sendByName(http.arg("ch").toInt(), http.arg("cmd"), http.arg("repeat").toInt());
+  String e = sendByName(http.arg("ch").toInt(), http.arg("cmd"),
+                        http.arg("repeat").toInt(), http.arg("hz").toInt());
   if (e.isEmpty()) okOut(); else jsonOut(400, errJson(e));
 }
 
@@ -651,6 +719,9 @@ void setup() {
   Serial.begin(115200);
   pinMode(STATUS_LED, OUTPUT);
   digitalWrite(STATUS_LED, LOW);
+  statusPixel.begin();
+  statusPixel.setBrightness(STATUS_PIXEL_BRIGHTNESS);
+  setStatusPixel(0);
 
   if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
   loadConfig();
@@ -687,6 +758,7 @@ void setup() {
 }
 
 void loop() {
+  updateStatusPixel();
   http.handleClient();
   tcpLoop();
   learnLoop();

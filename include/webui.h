@@ -47,6 +47,7 @@ label{display:block;color:var(--mut);font-size:12px;margin:8px 0 3px}
 <h2>Commands</h2>
 <div class="row" style="margin-bottom:6px">
 <span class="sm">Repeat</span><input id="rep" type="number" min="0" max="20" value="0" style="width:64px">
+<span class="sm">Raw kHz</span><input id="hz" type="number" min="20" max="100" value="38" style="width:64px" title="Carrier override for raw commands">
 <span class="sm">Tap a channel number to send on that output.</span>
 </div>
 <div id="list"></div>
@@ -100,7 +101,7 @@ async function refresh(){
     const b=document.createElement('div');b.className='row ch';
     for(let k=1;k<=NCH;k++){
       const x=document.createElement('button');x.textContent=k;x.title='Send on channel '+k;
-      x.onclick=async()=>{const r=await post('/api/send',{ch:k,cmd:n,repeat:+$('#rep').value||0});toast(r.ok?'Sent '+n+' on ch '+k:(r.error||'error'))};
+      x.onclick=async()=>{const r=await post('/api/send',{ch:k,cmd:n,repeat:+$('#rep').value||0,hz:+$('#hz').value||0});toast(r.ok?'Sent '+n+' on ch '+k:(r.error||'error'))};
       b.appendChild(x);
     }
     if(!info.builtin||info.overridden){

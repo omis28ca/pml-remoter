@@ -26,6 +26,13 @@ there is no commit history to consult; this file is the record of what happened.
 | `include/presets_xfinity.h` | **New this session.** Built-in Comcast/Xfinity IR command table |
 | `platformio.ini` | Pinned to `espressif32@^6.9.0` (Arduino-ESP32 2.x) — IRremoteESP8266 2.8.x needs the old ESP32 timer API; don't bump to platform 3.x without checking that first |
 
+### WS28xx status pixel
+
+`STATUS_PIXEL_PIN` is GPIO4 and `STATUS_PIXEL_COUNT` defaults to 1. The firmware
+uses Adafruit NeoPixel and drives transmit colors red/green/blue/yellow for
+channels 1-4 respectively. Receive/learn activity is cyan. Brightness defaults
+to 25% (`STATUS_PIXEL_BRIGHTNESS 64`) and can be changed in `include/config.h`.
+
 ## What was done this session
 1. **Set up the build.** Installed PlatformIO, ran `pio run` — it succeeded on the
    first try despite the README's old "not compiled or tested" warning (that
@@ -86,6 +93,10 @@ there is no commit history to consult; this file is the record of what happened.
 - Don't re-fetch the ComcastVizioRemote README unless verifying a detail — the
   full "XFinity XR2 Remote" and "Comcast Digital Adapter Remote" tables were
   already captured into `include/presets_xfinity.h` and this file.
+
+3. **Added WS28xx status indication** on GPIO4. The Adafruit NeoPixel library is
+   now a PlatformIO dependency; the firmware build completes successfully with
+   the pixel code enabled.
 - Rebuild/verify with `python -m platformio run` from the project root.
 - If adding more presets (e.g. Vizio TV codes as their own `XF_VIZIO_*` preset
   set, or other STB generations), follow the same pattern: add to the
