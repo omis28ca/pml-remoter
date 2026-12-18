@@ -25,7 +25,7 @@ button.del{color:var(--bad)}
 .cmd{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap}
 .cmd:first-child{border-top:0}
 .nm{font-weight:600}.sm{color:var(--mut);font-size:12px}
-.ch button{min-width:34px;padding:6px 8px}
+.ch button{min-width:90px;max-width:170px;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 label{display:block;color:var(--mut);font-size:12px;margin:8px 0 3px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#000c;padding:8px 14px;border-radius:8px;display:none}
@@ -59,6 +59,17 @@ label{display:block;color:var(--mut);font-size:12px;margin:8px 0 3px}
 </section>
 
 <section>
+<h2>Output channels</h2>
+<div class="grid">
+<div><label>Channel 1</label><input id="a1" maxlength="40"></div>
+<div><label>Channel 2</label><input id="a2" maxlength="40"></div>
+<div><label>Channel 3</label><input id="a3" maxlength="40"></div>
+<div><label>Channel 4</label><input id="a4" maxlength="40"></div>
+</div>
+<div class="row" style="margin-top:12px"><button class="pri" id="asave">Save channel names</button></div>
+</section>
+
+<section>
 <h2>Settings</h2>
 <div class="grid">
 <div><label>Wi-Fi SSID</label><input id="c_ssid"></div>
@@ -78,6 +89,7 @@ label{display:block;color:var(--mut);font-size:12px;margin:8px 0 3px}
 <script>
 const $=s=>document.querySelector(s);
 const NCH=4;
+let channelAliases=Array.from({length:NCH},(_,i)=>'Channel '+(i+1));
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.h);toast.h=setTimeout(()=>t.style.display='none',2200)}
 async function api(p,o){const r=await fetch(p,o);let j={};try{j=await r.json()}catch(e){}return j}
 function post(p,b){return api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})})}
@@ -100,8 +112,9 @@ async function refresh(){
     i.children[1].textContent=info.summary;
     const b=document.createElement('div');b.className='row ch';
     for(let k=1;k<=NCH;k++){
-      const x=document.createElement('button');x.textContent=k;x.title='Send on channel '+k;
-      x.onclick=async()=>{const r=await post('/api/send',{ch:k,cmd:n,repeat:+$('#rep').value||0,hz:+$('#hz').value||0});toast(r.ok?'Sent '+n+' on ch '+k:(r.error||'error'))};
+      const alias=channelAliases[k-1];
+      const x=document.createElement('button');x.textContent=k+' · '+alias;x.title='Send on channel '+k+': '+alias;
+      x.onclick=async()=>{const r=await post('/api/send',{ch:k,cmd:n,repeat:+$('#rep').value||0,hz:+$('#hz').value||0});toast(r.ok?'Sent '+n+' on '+alias:(r.error||'error'))};
       b.appendChild(x);
     }
     if(!info.builtin||info.overridden){
@@ -142,12 +155,27 @@ async function loadCfg(){
   $('#c_ssid').value=c.ssid||'';$('#c_mh').value=c.mqttHost||'';$('#c_mp').value=c.mqttPort||1883;
   $('#c_mu').value=c.mqttUser||'';$('#c_pre').value=c.mqttPrefix||'irhub';$('#c_me').checked=!!c.mqttEnabled;
 }
+async function loadChannels(){
+  const c=await api('/api/channels');
+  if(Array.isArray(c.channels)){
+    channelAliases=c.channels.map((x,i)=>x.alias||'Channel '+(i+1));
+  }
+  channelAliases.forEach((alias,i)=>$('#a'+(i+1)).value=alias);
+}
+$('#asave').onclick=async()=>{
+  const channels=Array.from({length:NCH},(_,i)=>({id:i+1,alias:$('#a'+(i+1)).value}));
+  const r=await post('/api/channels',{channels});
+  if(!r.ok){toast(r.error||'error');return}
+  channelAliases=r.channels.map(x=>x.alias);
+  channelAliases.forEach((alias,i)=>$('#a'+(i+1)).value=alias);
+  toast('Channel names saved');refresh();
+};
 $('#save').onclick=async()=>{
   const r=await post('/api/config',{ssid:$('#c_ssid').value,pass:$('#c_pass').value,mqttHost:$('#c_mh').value,
     mqttPort:+$('#c_mp').value||1883,mqttUser:$('#c_mu').value,mqttPass:$('#c_mw').value,
     mqttPrefix:$('#c_pre').value,mqttEnabled:$('#c_me').checked});
   toast(r.ok?'Saved. Rebooting…':(r.error||'error'));
 };
-status();refresh();loadCfg();setInterval(status,5000);
+status();loadChannels().then(refresh);loadCfg();setInterval(status,5000);
 </script>
 </body></html>)rawliteral";

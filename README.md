@@ -4,12 +4,15 @@ Four independent IR outputs (each can drive a different device) and one IR recei
 Control it from a web UI, REST, a line-based TCP socket, or MQTT. Learned commands are stored in
 flash (LittleFS) and survive reboots.
 
+Complete references: [Xfinity support](XFINITY.md), [HTTP API](API.md), and
+[MQTT API](MQTT.md).
+
 Built on [IRremoteESP8266](https://github.com/crankyoldgit/IRremoteESP8266) for protocol encode/decode.
 Design ideas borrowed from qvinhdao/esp32_universalremote (multi-emitter + learning + web UI),
 mdhiggins/ESP8266-HTTP-IR-Blaster (simple HTTP command format) and IRMQTTServer (MQTT layout).
 
-> **Status:** written and reviewed but **not compiled or tested on hardware** (the build sandbox had no
-> package access). Expect to fix a typo or two on first build.
+> **Status:** builds cleanly and has been flashed to an ESP32. The built-in IR
+> presets have not yet been verified against a physical Xfinity box.
 
 ## Build and flash
 
@@ -25,7 +28,9 @@ No filesystem upload is needed. The web UI is embedded in the firmware and Littl
 
 1. With no saved Wi-Fi, the board starts an open access point named `IRHub-Setup`.
 2. Join it and open `http://192.168.4.1`. Enter your Wi-Fi (and MQTT, if wanted) under **Settings**, then **Save & reboot**.
-3. Afterwards use `http://irhub.local` or the IP the router gave it.
+3. Afterwards use `http://irhub-XXXXXX.local` or the IP the router gave it. `XXXXXX`
+  is the final six hexadecimal digits of that device's Wi-Fi MAC address. The exact
+  hostname is also printed over serial and returned by `GET /api/status`.
 
 ## Wiring (classic ESP32 DevKit; pins are in `include/config.h`)
 
@@ -34,8 +39,16 @@ No filesystem upload is needed. The web UI is embedded in the firmware and Littl
 | IR out channel 1 / 2 / 3 / 4 | 25 / 26 / 27 / 32 |
 | IR receiver OUT | 34 (input-only pin, fine for a receiver) |
 | Status LED | 2 |
+| WS28xx status pixels (4) | 4 |
 
 **Receiver:** TSOP38238 or similar (38 kHz). VCC to 3V3, GND to GND, OUT to GPIO34.
+
+**Status pixels:** Connect the four-pixel data input to GPIO4. Transmit channels 1-4
+light their matching pixel red, green, blue, or yellow. All four pixels show cyan
+during IR learning. At idle, all four pixels are amber in setup AP mode, green
+while connected to Wi-Fi, and off if the station connection is lost. Transmit and
+learn indications temporarily override the network status, which is restored
+afterward.
 
 **Each output channel (×4)**, do not drive an IR LED straight from a GPIO:
 
@@ -57,9 +70,14 @@ No filesystem upload is needed. The web UI is embedded in the firmware and Littl
 (15 s timeout). Known protocols are stored as protocol + bits + value. Anything else is stored as raw pulse timings.
 Repeat/hold frames are ignored.
 
-**Send:** tap a channel number next to a command in the UI, or use any of the APIs below.
+**Send:** tap a channel name next to a command in the UI, or use any of the APIs below.
+Channel aliases are edited under **Output channels**, persist on the ESP32, and
+update immediately without rebooting. Numeric channel IDs remain 1-4 for APIs.
 
 ### Built-in Comcast/Xfinity presets — no learning required
+
+See [XFINITY.md](XFINITY.md) for the complete command inventory, interface
+examples, override workflow, sequence behavior, and troubleshooting.
 
 The firmware ships with the IR command set for Comcast/Xfinity set-top boxes (XR2/XR11-era
 remotes, XMP protocol), captured and published by
@@ -98,6 +116,8 @@ those buttons — see `include/presets_xfinity.h`.
 
 ### REST
 
+See [API.md](API.md) for complete schemas, responses, errors, and examples.
+
 ```
 GET  /send?ch=1&cmd=TV_POWER&repeat=0                       plain GET, handy for simple controllers
 POST /api/send   {"ch":1,"cmd":"TV_POWER","repeat":0}
@@ -118,9 +138,11 @@ LEARN TV_POWER                      -> OK, later LEARNED <name> <summary> or LEA
 CANCEL | DEL <name> | STATUS
 ```
 
-Example from a control system: open a TCP socket to `irhub.local:4999` and send `SEND 1 TV_POWER\r`.
+Example from a control system: open a TCP socket to `irhub-XXXXXX.local:4999` and send `SEND 1 TV_POWER\r`.
 
 ### MQTT (prefix configurable, default `irhub`)
+
+See [MQTT.md](MQTT.md) for direct control topics and the full request/response API.
 
 | Topic | Direction | Payload |
 |---|---|---|
@@ -136,10 +158,11 @@ Example from a control system: open a TCP socket to `irhub.local:4999` and send 
 - Protocols with long state (most air-conditioner remotes) are learned as raw timings, not decoded.
 - Raw sends are bit-banged by the library, so each send briefly blocks the CPU (tens of milliseconds). Sends are serialized, never simultaneous across channels.
 - There is no authentication. Keep it on a trusted LAN or VLAN.
-- Settings changes (Wi-Fi, MQTT) apply after the automatic reboot.
+- Wi-Fi and MQTT settings apply after the automatic reboot. Channel alias changes
+  apply immediately.
 - No Home Assistant auto-discovery yet; it's an easy addition on top of the MQTT layer.
 
 ## Ideas for next steps
 
-Per-command default repeat counts, a "send on all channels" action, an OTA update endpoint, and a status LED per channel.
+Per-command default repeat counts, a "send on all channels" action, and an OTA update endpoint.
 (Basic macros — a fixed sequence of codes and delays under one name — now exist via the `seq` command shape; a cross-channel version of that is still open.)

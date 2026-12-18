@@ -30,6 +30,7 @@ struct Config {
   String mqttHost, mqttUser, mqttPass;
   String mqttPrefix = "irhub";
   uint16_t mqttPort = 1883;
+  String channelAliases[NUM_CHANNELS];
 } cfg;
 
 IRsend *tx[NUM_CHANNELS];
@@ -50,6 +51,7 @@ JsonDocument cmds;        // name -> {proto,bits,hex,hz} or {raw:[...],hz} or {s
 JsonDocument presetCmds;  // same shape, built in from presets_xfinity.h; cmds[name] overrides a preset of the same name
 
 bool apMode = false;
+char deviceHostname[24] = HOSTNAME_PREFIX;
 uint32_t rebootAt = 0;
 uint32_t lastMqttTry = 0;
 
@@ -63,26 +65,60 @@ const uint32_t TX_COLORS[NUM_CHANNELS] = {
   0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00
 };
 const uint32_t RX_COLOR = 0x00FFFF;
+const uint32_t AP_COLOR = 0xFF8000;
+const uint32_t WIFI_COLOR = 0x00FF00;
 
-void setStatusPixel(uint32_t color) {
-  statusPixel.setPixelColor(0, color);
+enum NetworkPixelState : uint8_t {
+  NETWORK_PIXELS_OFF,
+  NETWORK_PIXELS_AP,
+  NETWORK_PIXELS_CONNECTED
+};
+
+NetworkPixelState displayedNetworkPixelState = NETWORK_PIXELS_OFF;
+
+void setAllStatusPixels(uint32_t color) {
+  statusPixel.fill(color);
   statusPixel.show();
 }
 
+NetworkPixelState currentNetworkPixelState() {
+  if (apMode) return NETWORK_PIXELS_AP;
+  if (WiFi.status() == WL_CONNECTED) return NETWORK_PIXELS_CONNECTED;
+  return NETWORK_PIXELS_OFF;
+}
+
+void showNetworkStatus() {
+  displayedNetworkPixelState = currentNetworkPixelState();
+  if (displayedNetworkPixelState == NETWORK_PIXELS_AP) setAllStatusPixels(AP_COLOR);
+  else if (displayedNetworkPixelState == NETWORK_PIXELS_CONNECTED) setAllStatusPixels(WIFI_COLOR);
+  else setAllStatusPixels(0);
+  statusPixelOffAt = 0;
+}
+
+void updateNetworkStatus() {
+  if (!learnActive && !statusPixelOffAt &&
+      currentNetworkPixelState() != displayedNetworkPixelState) {
+    showNetworkStatus();
+  }
+}
+
 void showTxStatus(int ch) {
-  if (ch >= 1 && ch <= NUM_CHANNELS) setStatusPixel(TX_COLORS[ch - 1]);
+  statusPixel.clear();
+  if (ch >= 1 && ch <= NUM_CHANNELS && ch <= STATUS_PIXEL_COUNT) {
+    statusPixel.setPixelColor(ch - 1, TX_COLORS[ch - 1]);
+  }
+  statusPixel.show();
   statusPixelOffAt = 0;
 }
 
 void showRxStatus(uint32_t durationMs = 0) {
-  setStatusPixel(RX_COLOR);
+  setAllStatusPixels(RX_COLOR);
   statusPixelOffAt = durationMs ? millis() + durationMs : 0;
 }
 
 void updateStatusPixel() {
   if (statusPixelOffAt && (int32_t)(millis() - statusPixelOffAt) >= 0) {
-    setStatusPixel(0);
-    statusPixelOffAt = 0;
+    showNetworkStatus();
   }
 }
 
@@ -131,6 +167,14 @@ String summarize(JsonVariantConst c) {
   return String(c["proto"] | "?") + " " + String((int)(c["bits"] | 0)) + "b 0x" + String(c["hex"] | "");
 }
 
+String defaultChannelAlias(int index) {
+  return "Channel " + String(index + 1);
+}
+
+void initChannelAliases() {
+  for (int i = 0; i < NUM_CHANNELS; i++) cfg.channelAliases[i] = defaultChannelAlias(i);
+}
+
 void loadConfig() {
   JsonDocument d;
   if (!loadJson(CFG_FILE, d)) return;
@@ -142,9 +186,18 @@ void loadConfig() {
   cfg.mqttUser = d["mqttUser"] | "";
   cfg.mqttPass = d["mqttPass"] | "";
   cfg.mqttPrefix = d["mqttPrefix"] | "irhub";
+  JsonArrayConst aliases = d["channelAliases"].as<JsonArrayConst>();
+  for (int i = 0; i < NUM_CHANNELS && i < (int)aliases.size(); i++) {
+    if (!aliases[i].is<const char *>()) continue;
+    String alias = aliases[i].as<const char *>();
+    alias.trim();
+    if (!alias.isEmpty() && alias.length() <= CHANNEL_ALIAS_MAX_LENGTH) {
+      cfg.channelAliases[i] = alias;
+    }
+  }
 }
 
-void saveConfig() {
+bool saveConfig() {
   JsonDocument d;
   d["ssid"] = cfg.ssid;
   d["pass"] = cfg.pass;
@@ -154,7 +207,9 @@ void saveConfig() {
   d["mqttUser"] = cfg.mqttUser;
   d["mqttPass"] = cfg.mqttPass;
   d["mqttPrefix"] = cfg.mqttPrefix;
-  saveJson(CFG_FILE, d);
+  JsonArray aliases = d["channelAliases"].to<JsonArray>();
+  for (int i = 0; i < NUM_CHANNELS; i++) aliases.add(cfg.channelAliases[i]);
+  return saveJson(CFG_FILE, d);
 }
 
 void loadPresets() {
@@ -238,7 +293,7 @@ String doSend(int ch, JsonVariantConst c, int repeat) {
     err = sendOneCode(s, c, repeat);
   }
   digitalWrite(STATUS_LED, LOW);
-  setStatusPixel(0);
+  showNetworkStatus();
   return err;
 }
 
@@ -300,7 +355,7 @@ void stopLearn(const char *status) {
   learnStatus = status;
   digitalWrite(STATUS_LED, LOW);
   if (strcmp(status, "learned") == 0) showRxStatus(350);
-  else setStatusPixel(0);
+  else showNetworkStatus();
   mqttPub("learn/status", status);
 }
 
@@ -430,7 +485,9 @@ String tcpExec(const String &line) {
     return "OK";
   }
   if (tok[0] == "STATUS") {
-    return "STATUS ip=" + WiFi.localIP().toString() + " channels=" + String(NUM_CHANNELS) +
+      String ip = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+      return "STATUS hostname=" + String(deviceHostname) + " ip=" + ip +
+        " channels=" + String(NUM_CHANNELS) +
            " learn=" + learnStatus + " commands=" + String((unsigned)cmds.size()) +
            " presets=" + String((unsigned)presetCmds.size());
   }
@@ -473,7 +530,211 @@ void tcpLoop() {
 // Subscribes:  <prefix>/ch/<1-4>/send   payload: command name, or JSON {"cmd":"X","repeat":1} / ad-hoc proto or raw
 //              <prefix>/learn           payload: name to store the next button press under
 //              <prefix>/learn/cancel
+//              <prefix>/api/request     correlated JSON management requests
 // Publishes:   <prefix>/status (retained online/offline), <prefix>/event, <prefix>/learned, <prefix>/learn/status
+//              <prefix>/api/response    correlated JSON management responses
+void addStatusData(JsonObject data) {
+  data["ip"] = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  data["hostname"] = deviceHostname;
+  data["url"] = "http://" + String(deviceHostname) + ".local";
+  data["ap"] = apMode;
+  data["rssi"] = apMode ? 0 : WiFi.RSSI();
+  data["channels"] = NUM_CHANNELS;
+  JsonArray aliases = data["channelAliases"].to<JsonArray>();
+  for (int i = 0; i < NUM_CHANNELS; i++) aliases.add(cfg.channelAliases[i]);
+  data["mqtt"] = cfg.mqttEnabled ? (mqtt.connected() ? "connected" : "disconnected") : "off";
+  data["learn"] = learnStatus;
+  data["tcpPort"] = TCP_PORT;
+  data["uptime"] = millis() / 1000;
+  data["heap"] = ESP.getFreeHeap();
+}
+
+void addLearnData(JsonObject data) {
+  data["active"] = learnActive;
+  data["state"] = learnStatus;
+  data["name"] = learnName;
+}
+
+void addConfigData(JsonObject data) {
+  data["ssid"] = cfg.ssid;
+  data["mqttEnabled"] = cfg.mqttEnabled;
+  data["mqttHost"] = cfg.mqttHost;
+  data["mqttPort"] = cfg.mqttPort;
+  data["mqttUser"] = cfg.mqttUser;
+  data["mqttPrefix"] = cfg.mqttPrefix;
+}
+
+void addChannelData(JsonObject data) {
+  JsonArray channels = data["channels"].to<JsonArray>();
+  for (int i = 0; i < NUM_CHANNELS; i++) {
+    JsonObject channel = channels.add<JsonObject>();
+    channel["id"] = i + 1;
+    channel["alias"] = cfg.channelAliases[i];
+  }
+}
+
+String updateChannelAliases(JsonVariantConst data) {
+  if (!data["channels"].is<JsonArrayConst>()) return "channels array required";
+  JsonArrayConst channels = data["channels"].as<JsonArrayConst>();
+  if (channels.size() != NUM_CHANNELS) return "exactly " + String(NUM_CHANNELS) + " channels required";
+
+  String nextAliases[NUM_CHANNELS];
+  bool seen[NUM_CHANNELS] = {};
+  for (JsonVariantConst value : channels) {
+    if (!value.is<JsonObjectConst>()) return "channel objects required";
+    int id = value["id"] | 0;
+    if (id < 1 || id > NUM_CHANNELS || seen[id - 1]) return "invalid channel id";
+    if (!value["alias"].is<const char *>()) return "alias string required";
+    String alias = value["alias"].as<const char *>();
+    alias.trim();
+    if (alias.isEmpty()) alias = defaultChannelAlias(id - 1);
+    if (alias.length() > CHANNEL_ALIAS_MAX_LENGTH) {
+      return "alias exceeds " + String(CHANNEL_ALIAS_MAX_LENGTH) + " bytes";
+    }
+    nextAliases[id - 1] = alias;
+    seen[id - 1] = true;
+  }
+
+  String previousAliases[NUM_CHANNELS];
+  for (int i = 0; i < NUM_CHANNELS; i++) {
+    previousAliases[i] = cfg.channelAliases[i];
+    cfg.channelAliases[i] = nextAliases[i];
+  }
+  if (saveConfig()) return "";
+  for (int i = 0; i < NUM_CHANNELS; i++) cfg.channelAliases[i] = previousAliases[i];
+  return "save failed";
+}
+
+void addCommandList(JsonObject out) {
+  for (JsonPairConst kv : presetCmds.as<JsonObjectConst>()) {
+    JsonObject entry = out[String(kv.key().c_str())].to<JsonObject>();
+    entry["summary"] = summarize(kv.value());
+    entry["builtin"] = true;
+  }
+  for (JsonPairConst kv : cmds.as<JsonObjectConst>()) {
+    String key(kv.key().c_str());
+    bool wasBuiltin = out[key]["builtin"] | false;
+    JsonObject entry = out[key].to<JsonObject>();
+    entry["summary"] = summarize(kv.value());
+    entry["builtin"] = false;
+    entry["overridden"] = wasBuiltin;
+  }
+}
+
+void applyConfig(JsonVariantConst data) {
+  if (data["ssid"].is<const char *>()) cfg.ssid = data["ssid"].as<const char *>();
+  String password = data["pass"] | "";
+  if (password.length()) cfg.pass = password;
+  if (data["mqttEnabled"].is<bool>()) cfg.mqttEnabled = data["mqttEnabled"];
+  if (data["mqttHost"].is<const char *>()) cfg.mqttHost = data["mqttHost"].as<const char *>();
+  if (data["mqttPort"].is<int>()) cfg.mqttPort = data["mqttPort"];
+  if (data["mqttUser"].is<const char *>()) cfg.mqttUser = data["mqttUser"].as<const char *>();
+  String mqttPassword = data["mqttPass"] | "";
+  if (mqttPassword.length()) cfg.mqttPass = mqttPassword;
+  String prefix = data["mqttPrefix"] | "";
+  prefix.trim();
+  if (prefix.length()) cfg.mqttPrefix = prefix;
+}
+
+int importCommands(JsonObjectConst incoming) {
+  int imported = 0;
+  for (JsonPairConst kv : incoming) {
+    String name = cleanName(String(kv.key().c_str()));
+    if (name.isEmpty()) continue;
+    cmds[name].set(kv.value());
+    imported++;
+  }
+  return imported;
+}
+
+void mqttApiError(JsonDocument &response, const String &error) {
+  response["ok"] = false;
+  response["error"] = error;
+}
+
+void handleMqttApi(const String &payload, const String &responseTopic) {
+  JsonDocument request;
+  JsonDocument response;
+  bool scheduleReboot = false;
+  uint32_t rebootDelayMs = 500;
+
+  DeserializationError parseError = deserializeJson(request, payload);
+  if (parseError || !request.is<JsonObject>()) {
+    mqttApiError(response, "bad json");
+  } else {
+    response["id"].set(request["id"]);
+    String action = request["action"] | "";
+    response["action"] = action;
+    JsonVariantConst params = request["params"];
+    response["ok"] = true;
+
+    if (action == "status.get") {
+      addStatusData(response["data"].to<JsonObject>());
+    } else if (action == "send") {
+      String error = handleSendDoc(params);
+      if (!error.isEmpty()) mqttApiError(response, error);
+    } else if (action == "learn.get") {
+      addLearnData(response["data"].to<JsonObject>());
+    } else if (action == "learn.start") {
+      String name = cleanName(String(params["name"] | ""));
+      if (name.isEmpty()) mqttApiError(response, "name required");
+      else if (learnActive) mqttApiError(response, "learn already active");
+      else startLearn(name);
+    } else if (action == "learn.cancel") {
+      if (learnActive) stopLearn("cancelled");
+    } else if (action == "commands.list") {
+      addCommandList(response["data"].to<JsonObject>());
+    } else if (action == "commands.export") {
+      response["data"]["commands"].set(cmds.as<JsonVariantConst>());
+    } else if (action == "commands.import") {
+      if (!params["commands"].is<JsonObjectConst>()) {
+        mqttApiError(response, "commands object required");
+      } else {
+        int imported = importCommands(params["commands"].as<JsonObjectConst>());
+        if (!saveJson(CMD_FILE, cmds)) mqttApiError(response, "save failed");
+        else response["data"]["imported"] = imported;
+      }
+    } else if (action == "command.delete") {
+      String name = params["name"] | "";
+      if (name.isEmpty()) mqttApiError(response, "name required");
+      else {
+        cmds.remove(name);
+        if (!saveJson(CMD_FILE, cmds)) mqttApiError(response, "save failed");
+      }
+    } else if (action == "config.get") {
+      addConfigData(response["data"].to<JsonObject>());
+    } else if (action == "channels.get") {
+      addChannelData(response["data"].to<JsonObject>());
+    } else if (action == "channels.set") {
+      String error = updateChannelAliases(params);
+      if (!error.isEmpty()) mqttApiError(response, error);
+      else addChannelData(response["data"].to<JsonObject>());
+    } else if (action == "config.set") {
+      if (!params.is<JsonObjectConst>()) mqttApiError(response, "params object required");
+      else {
+        applyConfig(params);
+        if (!saveConfig()) mqttApiError(response, "save failed");
+        else {
+          scheduleReboot = true;
+          rebootDelayMs = 1000;
+        }
+      }
+    } else if (action == "reboot") {
+      scheduleReboot = true;
+    } else {
+      mqttApiError(response, "unknown action");
+    }
+  }
+
+  String responsePayload;
+  serializeJson(response, responsePayload);
+  if (!mqtt.publish(responseTopic.c_str(), responsePayload.c_str())) {
+    Serial.println("MQTT API response publish failed");
+    scheduleReboot = false;
+  }
+  if (scheduleReboot) rebootAt = millis() + rebootDelayMs;
+}
+
 void mqttCallback(char *topic, byte *payload, unsigned int len) {
   String t(topic);
   String p;
@@ -501,6 +762,8 @@ void mqttCallback(char *topic, byte *payload, unsigned int len) {
     if (!learnActive) startLearn(nm);
   } else if (sub == "learn/cancel") {
     if (learnActive) stopLearn("cancelled");
+  } else if (sub == "api/request") {
+    handleMqttApi(p, base + "api/response");
   }
 }
 
@@ -510,7 +773,7 @@ void mqttLoop() {
   if (millis() - lastMqttTry < 5000) return;
   lastMqttTry = millis();
 
-  String cid = String(HOSTNAME) + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  String cid(deviceHostname);
   String will = cfg.mqttPrefix + "/status";
   bool ok = cfg.mqttUser.length()
                 ? mqtt.connect(cid.c_str(), cfg.mqttUser.c_str(), cfg.mqttPass.c_str(), will.c_str(), 0, true, "offline")
@@ -520,6 +783,7 @@ void mqttLoop() {
     mqtt.subscribe((cfg.mqttPrefix + "/ch/+/send").c_str());
     mqtt.subscribe((cfg.mqttPrefix + "/learn").c_str());
     mqtt.subscribe((cfg.mqttPrefix + "/learn/cancel").c_str());
+    mqtt.subscribe((cfg.mqttPrefix + "/api/request").c_str());
   }
 }
 
@@ -531,15 +795,7 @@ void hRoot() { http.send_P(200, "text/html", INDEX_HTML); }
 
 void hStatus() {
   JsonDocument d;
-  d["ip"] = apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
-  d["ap"] = apMode;
-  d["rssi"] = apMode ? 0 : WiFi.RSSI();
-  d["channels"] = NUM_CHANNELS;
-  d["mqtt"] = cfg.mqttEnabled ? (mqtt.connected() ? "connected" : "disconnected") : "off";
-  d["learn"] = learnStatus;
-  d["tcpPort"] = TCP_PORT;
-  d["uptime"] = millis() / 1000;
-  d["heap"] = ESP.getFreeHeap();
+  addStatusData(d.to<JsonObject>());
   String s;
   serializeJson(d, s);
   jsonOut(200, s);
@@ -550,20 +806,7 @@ void hStatus() {
 // overridden=true means a learned command is standing in for a built-in preset of the same name.
 void hCommands() {
   JsonDocument out;
-  JsonObject o = out.to<JsonObject>();
-  for (JsonPairConst kv : presetCmds.as<JsonObjectConst>()) {
-    JsonObject e = o[String(kv.key().c_str())].to<JsonObject>();
-    e["summary"] = summarize(kv.value());
-    e["builtin"] = true;
-  }
-  for (JsonPairConst kv : cmds.as<JsonObjectConst>()) {
-    String key = String(kv.key().c_str());
-    bool wasBuiltin = o[key]["builtin"] | false;
-    JsonObject e = o[key].to<JsonObject>();
-    e["summary"] = summarize(kv.value());
-    e["builtin"] = false;
-    e["overridden"] = wasBuiltin;
-  }
+  addCommandList(out.to<JsonObject>());
   String s;
   serializeJson(out, s);
   jsonOut(200, s);
@@ -595,9 +838,7 @@ void hLearnPost() {
 
 void hLearnGet() {
   JsonDocument d;
-  d["active"] = learnActive;
-  d["state"] = learnStatus;
-  d["name"] = learnName;
+  addLearnData(d.to<JsonObject>());
   String s;
   serializeJson(d, s);
   jsonOut(200, s);
@@ -612,7 +853,7 @@ void hDelete() {
   String name = http.arg("name");
   if (name.isEmpty()) { jsonOut(400, errJson("name required")); return; }
   cmds.remove(name);
-  saveJson(CMD_FILE, cmds);
+  if (!saveJson(CMD_FILE, cmds)) { jsonOut(500, errJson("save failed")); return; }
   okOut();
 }
 
@@ -626,14 +867,8 @@ void hExport() {
 void hImport() {
   JsonDocument d;
   if (deserializeJson(d, http.arg("plain")) || !d.is<JsonObject>()) { jsonOut(400, errJson("expected a JSON object")); return; }
-  int n = 0;
-  for (JsonPair kv : d.as<JsonObject>()) {
-    String nm = cleanName(String(kv.key().c_str()));
-    if (nm.isEmpty()) continue;
-    cmds[nm].set(kv.value());
-    n++;
-  }
-  saveJson(CMD_FILE, cmds);
+  int n = importCommands(d.as<JsonObjectConst>());
+  if (!saveJson(CMD_FILE, cmds)) { jsonOut(500, errJson("save failed")); return; }
   JsonDocument r;
   r["ok"] = true;
   r["imported"] = n;
@@ -644,12 +879,7 @@ void hImport() {
 
 void hConfigGet() {
   JsonDocument d;
-  d["ssid"] = cfg.ssid;
-  d["mqttEnabled"] = cfg.mqttEnabled;
-  d["mqttHost"] = cfg.mqttHost;
-  d["mqttPort"] = cfg.mqttPort;
-  d["mqttUser"] = cfg.mqttUser;
-  d["mqttPrefix"] = cfg.mqttPrefix;
+  addConfigData(d.to<JsonObject>());
   String s;
   serializeJson(d, s);
   jsonOut(200, s);
@@ -658,21 +888,34 @@ void hConfigGet() {
 void hConfigPost() {
   JsonDocument d;
   if (deserializeJson(d, http.arg("plain"))) { jsonOut(400, errJson("bad json")); return; }
-  if (d["ssid"].is<const char *>()) cfg.ssid = d["ssid"].as<const char *>();
-  String pw = d["pass"] | "";
-  if (pw.length()) cfg.pass = pw;  // blank = keep existing
-  if (d["mqttEnabled"].is<bool>()) cfg.mqttEnabled = d["mqttEnabled"];
-  if (d["mqttHost"].is<const char *>()) cfg.mqttHost = d["mqttHost"].as<const char *>();
-  if (d["mqttPort"].is<int>()) cfg.mqttPort = d["mqttPort"];
-  if (d["mqttUser"].is<const char *>()) cfg.mqttUser = d["mqttUser"].as<const char *>();
-  String mpw = d["mqttPass"] | "";
-  if (mpw.length()) cfg.mqttPass = mpw;
-  String pre = d["mqttPrefix"] | "";
-  pre.trim();
-  if (pre.length()) cfg.mqttPrefix = pre;
-  saveConfig();
+  applyConfig(d.as<JsonVariantConst>());
+  if (!saveConfig()) { jsonOut(500, errJson("save failed")); return; }
   rebootAt = millis() + 1000;  // settings apply after reboot
   okOut();
+}
+
+void hChannelsGet() {
+  JsonDocument d;
+  addChannelData(d.to<JsonObject>());
+  String s;
+  serializeJson(d, s);
+  jsonOut(200, s);
+}
+
+void hChannelsPost() {
+  JsonDocument d;
+  if (deserializeJson(d, http.arg("plain"))) { jsonOut(400, errJson("bad json")); return; }
+  String error = updateChannelAliases(d.as<JsonVariantConst>());
+  if (!error.isEmpty()) {
+    jsonOut(error == "save failed" ? 500 : 400, errJson(error));
+    return;
+  }
+  JsonDocument response;
+  response["ok"] = true;
+  addChannelData(response.to<JsonObject>());
+  String s;
+  serializeJson(response, s);
+  jsonOut(200, s);
 }
 
 void hReboot() {
@@ -694,16 +937,26 @@ void setupHttp() {
   http.on("/api/import", HTTP_POST, hImport);
   http.on("/api/config", HTTP_GET, hConfigGet);
   http.on("/api/config", HTTP_POST, hConfigPost);
+  http.on("/api/channels", HTTP_GET, hChannelsGet);
+  http.on("/api/channels", HTTP_POST, hChannelsPost);
   http.on("/api/reboot", HTTP_POST, hReboot);
   http.onNotFound([]() { jsonOut(404, errJson("not found")); });
   http.begin();
 }
 
 // ---------------------------------------------------------------- setup ----
+void initDeviceHostname() {
+  WiFi.mode(WIFI_STA);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(deviceHostname, sizeof(deviceHostname), "%s-%02X%02X%02X",
+           HOSTNAME_PREFIX, mac[3], mac[4], mac[5]);
+}
+
 bool connectWifi() {
   if (cfg.ssid.isEmpty()) return false;
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
+  WiFi.setHostname(deviceHostname);
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   uint32_t t = millis();
@@ -721,7 +974,10 @@ void setup() {
   digitalWrite(STATUS_LED, LOW);
   statusPixel.begin();
   statusPixel.setBrightness(STATUS_PIXEL_BRIGHTNESS);
-  setStatusPixel(0);
+  setAllStatusPixels(0);
+  initDeviceHostname();
+  initChannelAliases();
+  Serial.printf("Device hostname: %s.local\n", deviceHostname);
 
   if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
   loadConfig();
@@ -735,20 +991,24 @@ void setup() {
   // The receiver stays off until learn mode starts, so it never hears our own transmissions.
 
   if (connectWifi()) {
-    Serial.printf("Wi-Fi connected: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("Wi-Fi connected: %s (http://%s.local)\n",
+                  WiFi.localIP().toString().c_str(), deviceHostname);
   } else {
     apMode = true;
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID);
     Serial.printf("Setup AP '%s' at %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
   }
+  showNetworkStatus();
 
-  if (MDNS.begin(HOSTNAME)) {
+  if (MDNS.begin(deviceHostname)) {
     MDNS.addService("http", "tcp", 80);
     MDNS.addService("irhub", "tcp", TCP_PORT);
+  } else {
+    Serial.println("mDNS responder failed to start");
   }
 
-  mqtt.setBufferSize(2048);
+  mqtt.setBufferSize(MQTT_BUFFER_SIZE);
   mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);  // cfg strings live for the whole run
   mqtt.setCallback(mqttCallback);
 
@@ -759,6 +1019,7 @@ void setup() {
 
 void loop() {
   updateStatusPixel();
+  updateNetworkStatus();
   http.handleClient();
   tcpLoop();
   learnLoop();

@@ -3,8 +3,8 @@
 ## What this project is
 4-channel ESP32 IR blaster + 1 learning IR receiver. Control via web UI, REST, a
 line-based TCP socket (port 4999), or MQTT. Learned commands persist in LittleFS
-(`/commands.json`). Built on IRremoteESP8266. Not a git repo (no `.git` here) —
-there is no commit history to consult; this file is the record of what happened.
+(`/commands.json`). Built on IRremoteESP8266. The repository is on `main` with
+`origin` pointing to `omis28ca/pml-remoter`.
 
 ## Current status
 - **Builds clean.** Toolchain: PlatformIO was not installed in this environment;
@@ -12,10 +12,10 @@ there is no commit history to consult; this file is the record of what happened.
   `C:\Python314` / `AppData\Roaming\Python\Python314` install, not on PATH as `pio`).
   Build with `cd W:\src\esp32-ir-hub && python -m platformio run` (or `python -m
   platformio run -t upload` to flash a connected board).
-- Flash usage: 73.8% (967,789 / 1,310,720 bytes). RAM: 14.7%.
-- **Still never flashed to real hardware** — no board was attached this session.
-  Everything below is "compiles and the embedded JSON parses correctly on a
-  desktop Python json parser," not "verified against a real Comcast box."
+- Flash usage: 75.7% (992,337 / 1,310,720 bytes). RAM: 14.8%.
+- Flashed successfully to an ESP32 on COM12. The live device responded at
+  `irhub-4EF5A0.local`, including the channel-alias API. The built-in IR presets
+  still have not been verified against a physical Comcast/Xfinity box.
 
 ## File map
 | File | Role |
@@ -24,14 +24,38 @@ there is no commit history to consult; this file is the record of what happened.
 | `include/config.h` | Pins, timeouts, buffer sizes |
 | `include/webui.h` | Entire web UI as one embedded HTML/CSS/JS string (`INDEX_HTML`) |
 | `include/presets_xfinity.h` | **New this session.** Built-in Comcast/Xfinity IR command table |
+| `XFINITY.md` | Xfinity command inventory, control examples, overrides, and troubleshooting |
+| `API.md` | Complete HTTP API reference |
+| `MQTT.md` | Complete MQTT direct-topic and request/response API reference |
 | `platformio.ini` | Pinned to `espressif32@^6.9.0` (Arduino-ESP32 2.x) — IRremoteESP8266 2.8.x needs the old ESP32 timer API; don't bump to platform 3.x without checking that first |
 
-### WS28xx status pixel
+### WS28xx status pixels
 
-`STATUS_PIXEL_PIN` is GPIO4 and `STATUS_PIXEL_COUNT` defaults to 1. The firmware
-uses Adafruit NeoPixel and drives transmit colors red/green/blue/yellow for
-channels 1-4 respectively. Receive/learn activity is cyan. Brightness defaults
-to 25% (`STATUS_PIXEL_BRIGHTNESS 64`) and can be changed in `include/config.h`.
+`STATUS_PIXEL_PIN` is GPIO4 and `STATUS_PIXEL_COUNT` defaults to 4. The firmware
+uses Adafruit NeoPixel; each transmit channel lights its matching pixel, using
+red/green/blue/yellow for channels 1-4 respectively. All four pixels show cyan
+for receive/learn activity. At idle, all four pixels are amber in setup AP mode,
+green while connected to Wi-Fi, and off if the station connection is lost.
+Activity colors temporarily override this network status and restore it when
+finished. Brightness defaults to 25%
+(`STATUS_PIXEL_BRIGHTNESS 64`) and can be changed in `include/config.h`.
+
+### Network discovery
+
+Each device derives a unique hostname from the final three bytes of its station
+MAC: `irhub-XXXXXX`. It announces `irhub-XXXXXX.local` through mDNS and uses the
+same value as its DHCP hostname and MQTT client ID. The HTTP `/api/status` response
+includes both `hostname` and `url`; TCP `STATUS` includes `hostname`. A hyphen is
+used instead of an underscore because underscores are not valid in DNS hostname
+labels and are rejected by some browsers and resolvers.
+
+### Channel aliases
+
+Four channel aliases persist in `/config.json`, defaulting to `Channel 1` through
+`Channel 4`. The web UI edits them under **Output channels** and displays them on
+send buttons. `GET/POST /api/channels` and MQTT RPC `channels.get/channels.set`
+provide the same `{id,alias}` model. Updates save immediately without rebooting;
+numeric channel IDs remain the stable control contract.
 
 ## What was done this session
 1. **Set up the build.** Installed PlatformIO, ran `pio run` — it succeeded on the
@@ -94,9 +118,9 @@ to 25% (`STATUS_PIXEL_BRIGHTNESS 64`) and can be changed in `include/config.h`.
   full "XFinity XR2 Remote" and "Comcast Digital Adapter Remote" tables were
   already captured into `include/presets_xfinity.h` and this file.
 
-3. **Added WS28xx status indication** on GPIO4. The Adafruit NeoPixel library is
-   now a PlatformIO dependency; the firmware build completes successfully with
-   the pixel code enabled.
+3. **Added four-pixel WS28xx status indication** on GPIO4. The Adafruit NeoPixel
+  library is now a PlatformIO dependency; the firmware build completes
+  successfully with the pixel code enabled.
 - Rebuild/verify with `python -m platformio run` from the project root.
 - If adding more presets (e.g. Vizio TV codes as their own `XF_VIZIO_*` preset
   set, or other STB generations), follow the same pattern: add to the
